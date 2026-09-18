@@ -126,6 +126,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     _set_object_permission,
     enforce_all_proxy_mcp_servers_grant_is_admin_only,
     handle_update_object_permission_common,
+    invalidate_object_permission_cache,
 )
 from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
@@ -2300,6 +2301,16 @@ async def update_team(
                 existing_team_row=existing_team_row,
             )
 
+        _stale_object_permission_ids: Final = (
+            tuple(
+                permission_id
+                for permission_id in (existing_team_row.object_permission_id, updated_kv.get("object_permission_id"))
+                if isinstance(permission_id, str)
+            )
+            if data.object_permission is not None
+            else ()
+        )
+
         # update team metadata fields
         _update_metadata_fields(updated_kv=updated_kv)
 
@@ -2349,6 +2360,11 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        if _stale_object_permission_ids:
+            await invalidate_object_permission_cache(
+                object_permission_ids=_stale_object_permission_ids,
+                user_api_key_cache=user_api_key_cache,
+            )
 
         if is_audit_logging_enabled():
             await _create_team_update_audit_log(

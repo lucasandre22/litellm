@@ -45,6 +45,7 @@ from litellm.proxy.management_endpoints.common_utils import (
 )
 from litellm.proxy.management_helpers.object_permission_utils import (
     handle_update_object_permission_common,
+    invalidate_object_permission_cache,
     prepare_object_permission_upsert,
     reject_ambiguous_mcp_tool_permission_keys,
 )
@@ -649,7 +650,7 @@ async def update_organization(
     """
     Update an organization
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     if prisma_client is None:
         raise HTTPException(
@@ -731,6 +732,19 @@ async def update_organization(
             existing_organization_row=existing_organization_row,
         )
 
+    _stale_object_permission_ids: Final = (
+        tuple(
+            permission_id
+            for permission_id in (
+                existing_organization_row.object_permission_id,
+                updated_organization_row.get("object_permission_id"),
+            )
+            if isinstance(permission_id, str)
+        )
+        if data.object_permission is not None
+        else ()
+    )
+
     budget_fields: Final = {
         k: v for k, v in data.model_dump().items() if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
@@ -750,6 +764,12 @@ async def update_organization(
         data=updated_organization_row,
         include={"members": True, "teams": True, "litellm_budget_table": True},
     )
+
+    if _stale_object_permission_ids:
+        await invalidate_object_permission_cache(
+            object_permission_ids=_stale_object_permission_ids,
+            user_api_key_cache=user_api_key_cache,
+        )
 
     return response
 
@@ -802,7 +822,7 @@ async def update_organization_v2(
     Validation failures return 422; the object-permission upsert, budget-row write, and
     org-row write are one transaction.
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     if prisma_client is None:
         raise HTTPException(
@@ -938,6 +958,19 @@ async def update_organization_v2(
             where={"organization_id": organization_id},
             data=organization_write_data,
             include={"members": True, "teams": True, "litellm_budget_table": True},
+        )
+
+    if object_permission_upsert is not None or object_permission_cleared:
+        await invalidate_object_permission_cache(
+            object_permission_ids=tuple(
+                permission_id
+                for permission_id in (
+                    existing_organization_row.object_permission_id,
+                    object_permission_upsert.object_permission_id if object_permission_upsert is not None else None,
+                )
+                if isinstance(permission_id, str)
+            ),
+            user_api_key_cache=user_api_key_cache,
         )
 
     return response

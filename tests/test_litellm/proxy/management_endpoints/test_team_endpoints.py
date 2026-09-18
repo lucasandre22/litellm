@@ -996,6 +996,94 @@ async def test_team_update_object_permissions_missing_permission_record(monkeypa
     mock_prisma_client.db.litellm_objectpermissiontable.upsert.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_team_update_invalidates_the_cached_object_permission(
+    disable_audit_logging_for_mocked_team,
+):
+    """
+    Regression test for GH #25286.
+
+    /team/update upserts the team's object_permission row by reusing its existing id, but
+    only refreshed the team-row cache. The object_permission row itself stayed cached under
+    its own key, so /key/generate immediately afterward validated mcp_access_groups against
+    the stale, pre-update grants until the management-object cache TTL expired. This must
+    fail before the fix (no delete_cache call for the permission row) and pass after it.
+    """
+    from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+    from fastapi import Request
+
+    from litellm.proxy._types import (
+        LiteLLM_ObjectPermissionBase,
+        LitellmUserRoles,
+        UpdateTeamRequest,
+        UserAPIKeyAuth,
+    )
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    mock_request = Mock(spec=Request)
+    mock_user_api_key_dict = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test_user_id")
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma_client,
+        patch("litellm.proxy.proxy_server.llm_router"),
+        patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache,  # test-quality-ok: proxy_server module global is the endpoint's only injection point
+        patch("litellm.proxy.proxy_server.proxy_logging_obj"),  # test-quality-ok: proxy_server module global is the endpoint's only injection point
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._refresh_cached_team",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.sync_team_access_group_membership",
+            new_callable=AsyncMock,
+        ),
+    ):
+        mock_cache.async_delete_cache = AsyncMock()
+
+        mock_existing_team = MagicMock()
+        mock_existing_team.model_dump.return_value = {
+            "team_id": "test_team_id",
+            "team_alias": "test_team",
+        }
+        mock_existing_team.object_permission_id = "existing_perm_id_123"
+        mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=mock_existing_team)
+
+        updated_team_row = MagicMock()
+        updated_team_row.team_id = "test_team_id"
+        updated_team_row.model_dump.return_value = {
+            "team_id": "test_team_id",
+            "object_permission_id": "existing_perm_id_123",
+        }
+        mock_prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=updated_team_row)
+        mock_prisma_client.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
+
+        existing_object_permission = MagicMock()
+        existing_object_permission.model_dump.return_value = {
+            "object_permission_id": "existing_perm_id_123",
+            "mcp_access_groups": ["G1"],
+        }
+        mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
+            return_value=existing_object_permission
+        )
+        updated_object_permission = MagicMock()
+        updated_object_permission.object_permission_id = "existing_perm_id_123"
+        mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(
+            return_value=updated_object_permission
+        )
+
+        await update_team(
+            data=UpdateTeamRequest(
+                team_id="test_team_id",
+                object_permission=LiteLLM_ObjectPermissionBase(mcp_access_groups=["G1", "G2"]),
+            ),
+            http_request=mock_request,
+            user_api_key_dict=mock_user_api_key_dict,
+        )
+
+    mock_cache.async_delete_cache.assert_any_call(key="object_permission_id:existing_perm_id_123")
+
+
 def test_team_member_add_duplication_check_raises_proxy_exception():
     """
     Test that team_member_add_duplication_check raises ProxyException when a user is already in the team

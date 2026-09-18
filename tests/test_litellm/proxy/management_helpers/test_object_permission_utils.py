@@ -17,6 +17,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     _resolve_team_allowed_mcp_servers,
     _set_object_permission,
     enforce_all_proxy_mcp_servers_grant_is_admin_only,
+    invalidate_object_permission_cache,
     prepare_object_permission_upsert,
     validate_key_mcp_servers_against_team,
     validate_key_search_tools_against_team,
@@ -1504,3 +1505,36 @@ def test_object_permission_dict_mirrors_pydantic_model():
         f"Only in Pydantic model: {sorted(pydantic_fields - typeddict_fields)}\n"
         f"Only in TypedDict:      {sorted(typeddict_fields - pydantic_fields)}"
     )
+
+
+@pytest.mark.asyncio
+async def test_invalidate_object_permission_cache_deletes_each_id_once():
+    """Regression test for GH #25286: a permission update must drop the cached row so
+    the next reader (e.g. /key/generate validating mcp_access_groups) doesn't see stale
+    grants. A duplicated id (the common case: update reuses the same object_permission_id)
+    must only be deleted once."""
+    cache = MagicMock()
+    cache.async_delete_cache = AsyncMock()
+
+    await invalidate_object_permission_cache(
+        object_permission_ids=("perm-a", "perm-a", "perm-b"),
+        user_api_key_cache=cache,
+    )
+
+    assert cache.async_delete_cache.await_count == 2
+    called_keys = {call.kwargs["key"] for call in cache.async_delete_cache.await_args_list}
+    assert called_keys == {"object_permission_id:perm-a", "object_permission_id:perm-b"}
+
+
+@pytest.mark.asyncio
+async def test_invalidate_object_permission_cache_is_best_effort():
+    """One unreachable cache entry must not stop the rest from being cleared."""
+    cache = MagicMock()
+    cache.async_delete_cache = AsyncMock(side_effect=[Exception("cache unreachable"), None])
+
+    await invalidate_object_permission_cache(
+        object_permission_ids=("perm-a", "perm-b"),
+        user_api_key_cache=cache,
+    )
+
+    assert cache.async_delete_cache.await_count == 2

@@ -38,7 +38,6 @@ from litellm.proxy.auth.password_policy import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import (
-    object_permission_cache_key,
     user_object_permission_id_cache_key,
 )
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
@@ -63,6 +62,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
 from litellm.proxy.management_helpers.object_permission_utils import (
     _set_object_permission,
     handle_update_object_permission_common,
+    invalidate_object_permission_cache,
 )
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.proxy.utils import handle_exception_on_proxy, hash_password
@@ -1430,11 +1430,11 @@ async def _invalidate_cached_user_entitlement(user_id: str | None, object_permis
     """
     from litellm.proxy.proxy_server import user_api_key_cache
 
-    keys: Final = (
-        *(object_permission_cache_key(permission_id) for permission_id in dict.fromkeys(object_permission_ids)),
-        *((user_object_permission_id_cache_key(user_id), user_id) if user_id is not None else ()),
+    await invalidate_object_permission_cache(
+        object_permission_ids=object_permission_ids,
+        user_api_key_cache=user_api_key_cache,
     )
-    for key in keys:
+    for key in ((user_object_permission_id_cache_key(user_id), user_id) if user_id is not None else ()):
         try:
             await user_api_key_cache.async_delete_cache(key=key)
         except Exception as e:  # noqa: BLE001  # a cache we cannot clear still expires; never fail the write

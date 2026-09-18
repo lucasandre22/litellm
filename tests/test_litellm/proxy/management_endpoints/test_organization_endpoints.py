@@ -715,7 +715,12 @@ async def _run_update_organization_v2(
     call_order.attach_mock(mock_prisma_client.db.litellm_organizationtable.update, "org_update")
     mock_prisma_client.call_order = call_order
 
+    mock_user_api_key_cache = MagicMock()
+    mock_user_api_key_cache.async_delete_cache = AsyncMock()
+    mock_prisma_client.user_api_key_cache = mock_user_api_key_cache
+
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", mock_user_api_key_cache)
     monkeypatch.setattr(organization_endpoints, "_verify_org_access", AsyncMock())
 
     auth = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-1")
@@ -1023,7 +1028,12 @@ async def test_v2_serializes_model_max_budget_on_budget_write(monkeypatch):
 
 
 async def _run_legacy_update_organization(
-    monkeypatch: pytest.MonkeyPatch, *, body: dict[str, object], existing_budget_id: str
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    body: dict[str, object],
+    existing_budget_id: str,
+    existing_object_permission_id: str | None = None,
+    existing_object_permission_row=None,
 ) -> AsyncMock:
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints import organization_endpoints
@@ -1036,11 +1046,23 @@ async def _run_legacy_update_organization(
     existing_org = MagicMock()
     existing_org.budget_id = existing_budget_id
     existing_org.metadata = {}
+    existing_org.object_permission_id = existing_object_permission_id
     mock_prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=existing_org)
     mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
     mock_prisma_client.db.litellm_budgettable.update = AsyncMock()
+    mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
+        return_value=existing_object_permission_row
+    )
+    updated_permission = MagicMock()
+    updated_permission.object_permission_id = existing_object_permission_id or "new_perm_id_456"
+    mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(return_value=updated_permission)
+
+    mock_user_api_key_cache = MagicMock()
+    mock_user_api_key_cache.async_delete_cache = AsyncMock()
+    mock_prisma_client.user_api_key_cache = mock_user_api_key_cache
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", mock_user_api_key_cache)
     monkeypatch.setattr(organization_endpoints, "_verify_org_access", AsyncMock())
 
     request = MagicMock()
@@ -1080,6 +1102,52 @@ async def test_legacy_update_without_budget_fields_skips_budget_write(monkeypatc
 
     prisma.db.litellm_budgettable.update.assert_not_awaited()
     assert prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]["organization_alias"] == "renamed"
+
+
+@pytest.mark.asyncio
+async def test_legacy_update_organization_invalidates_the_cached_object_permission(monkeypatch):
+    """
+    Regression test for GH #25286's bug class.
+
+    /organization/update upserts the org's object_permission row by reusing its existing id,
+    but never invalidated the cached permission row. A caller that resolved the same
+    object_permission_id right afterward saw the stale, pre-update grants until the
+    management-object cache TTL expired. This must fail before the fix (no delete_cache call
+    for the permission row) and pass after it.
+    """
+    prisma = await _run_legacy_update_organization(
+        monkeypatch,
+        body={
+            "organization_id": "org-1",
+            "object_permission": {"mcp_access_groups": ["G1", "G2"]},
+        },
+        existing_budget_id="budget-1",
+        existing_object_permission_id="existing_perm_id_123",
+    )
+
+    prisma.user_api_key_cache.async_delete_cache.assert_any_call(key="object_permission_id:existing_perm_id_123")
+
+
+@pytest.mark.asyncio
+async def test_v2_update_organization_invalidates_the_cached_object_permission(monkeypatch):
+    """
+    Regression test for GH #25286's bug class.
+
+    PATCH /v2/organization/{organization_id} upserts the org's object_permission row directly
+    (it doesn't even go through handle_update_object_permission_common), reusing the existing
+    id, but never invalidated the cached permission row. This is a second, independently
+    broken instance of the same bug in the same file: it must fail before the fix and pass
+    after it.
+    """
+    prisma = await _run_update_organization_v2(
+        monkeypatch,
+        body={"object_permission": {"mcp_access_groups": ["G1", "G2"]}},
+        existing_budget_id="budget-1",
+        existing_metadata={},
+        existing_object_permission_id="existing_perm_id_123",
+    )
+
+    prisma.user_api_key_cache.async_delete_cache.assert_any_call(key="object_permission_id:existing_perm_id_123")
 
 
 def test_build_budget_write_data_recomputes_reset_at_on_duration():

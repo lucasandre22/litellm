@@ -6948,6 +6948,78 @@ async def test_process_single_key_update():
 
 
 @pytest.mark.asyncio
+async def test_process_single_key_update_invalidates_the_cached_object_permission():
+    """
+    Regression test for GH #25286.
+
+    /key/update upserts the key's object_permission row by reusing its existing id, but
+    never invalidated the cached permission row. A caller that resolved the same
+    object_permission_id right afterward (e.g. another key/team sharing it, or a retry) saw
+    the stale, pre-update grants until the management-object cache TTL expired. This must
+    fail before the fix (no delete_cache call for the permission row) and pass after it.
+    """
+    from litellm.proxy._types import LiteLLM_ObjectPermissionBase
+
+    mock_prisma_client = AsyncMock()
+    mock_user_api_key_cache = MagicMock()
+    mock_user_api_key_cache.async_delete_cache = AsyncMock()
+    mock_proxy_logging_obj = MagicMock()
+    mock_llm_router = MagicMock()
+
+    existing_key = LiteLLM_VerificationToken(
+        token="test-key-123",
+        user_id="user-123",
+        object_permission_id="existing_perm_id_123",
+        team_id=None,
+    )
+
+    mock_updated_key_obj = MagicMock()
+    mock_updated_key_obj.model_dump.return_value = {"user_id": "user-123"}
+    mock_prisma_client.update_data = AsyncMock(return_value={"data": mock_updated_key_obj})
+
+    with (
+        patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints.prepare_key_update_data"
+        ) as mock_prepare,
+        patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints.TeamMemberPermissionChecks.can_team_member_execute_key_management_endpoint"
+        ),
+        patch("litellm.proxy.management_endpoints.key_management_endpoints._delete_cache_key_object"),
+        patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints.sync_key_update_access_group_membership"
+        ),
+        patch("litellm.proxy._types.hash_token", return_value="hashed-test-key-123"),
+        patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints._hash_token_if_needed",
+            return_value="hashed-test-key-123",
+        ),
+    ):
+        # Same object_permission_id as existing: an update reuses the row by id.
+        mock_prepare.return_value = {"object_permission_id": "existing_perm_id_123"}
+
+        update_key_request = UpdateKeyRequest(
+            key="test-key-123",
+            object_permission=LiteLLM_ObjectPermissionBase(mcp_access_groups=["G1", "G2"]),
+        )
+        user_api_key_dict = UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
+        )
+
+        await _process_single_key_update(
+            update_key_request=update_key_request,
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=None,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=mock_user_api_key_cache,
+            proxy_logging_obj=mock_proxy_logging_obj,
+            llm_router=mock_llm_router,
+            existing_key_row=existing_key,
+        )
+
+    mock_user_api_key_cache.async_delete_cache.assert_any_call(key="object_permission_id:existing_perm_id_123")
+
+
+@pytest.mark.asyncio
 async def test_bulk_update_keys_success(monkeypatch):
     """
     Test /key/bulk_update endpoint with successful updates.

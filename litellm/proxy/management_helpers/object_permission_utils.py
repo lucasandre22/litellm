@@ -17,6 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import ObjectPermissionDict, SpecialMCPServerName, SpecialMCPServerNames
+from litellm.proxy.common_utils.user_api_key_cache import object_permission_cache_key
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.table_repositories import MCPServerRepository
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
         LiteLLM_ObjectPermissionTable,
         LiteLLM_TeamTableCachedObj,
     )
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
 
 async def attach_object_permission_to_dict(
@@ -179,6 +181,29 @@ async def handle_update_object_permission_common(
     verbose_proxy_logger.debug("created_object_permission_row: %s", created_object_permission_row)
 
     return created_object_permission_row.object_permission_id
+
+
+async def invalidate_object_permission_cache(
+    object_permission_ids: tuple[str, ...],
+    user_api_key_cache: "UserApiKeyCache",
+) -> None:
+    """
+    Drop cached ``LiteLLM_ObjectPermissionTable`` rows after a write that upserted them by id.
+
+    ``get_object_permission`` is cache-first with no bypass, so a caller that resolves a team/key/org's
+    permissions right after this write (even via a DB-only-forced parent lookup) still sees the pre-write
+    row until this runs. Both the outgoing and incoming ids are passed, since an update can move a link
+    to a different row or clear it entirely; invalidating only one leaves the other's grants live.
+
+    Each deletion is isolated: one that fails must not skip the others, and a cache we cannot clear here
+    still expires on its own TTL.
+    """
+    for object_permission_id in dict.fromkeys(object_permission_ids):
+        key = object_permission_cache_key(object_permission_id)
+        try:
+            await user_api_key_cache.async_delete_cache(key=key)
+        except Exception as e:  # noqa: BLE001  # a cache we cannot clear still expires; never fail the write
+            verbose_proxy_logger.warning("Failed to invalidate cached object permission key %r: %s", key, e)
 
 
 async def _set_object_permission(

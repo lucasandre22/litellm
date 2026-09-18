@@ -106,6 +106,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     _set_object_permission,
     attach_object_permission_to_dict,
     handle_update_object_permission_common,
+    invalidate_object_permission_cache,
     validate_key_mcp_servers_against_team,
     validate_key_search_tools_against_team,
     validate_key_vector_stores_against_team,
@@ -2596,6 +2597,19 @@ async def _process_single_key_update(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+
+    if "object_permission_id" in non_default_values:
+        await invalidate_object_permission_cache(
+            object_permission_ids=tuple(
+                permission_id
+                for permission_id in (
+                    existing_key_row.object_permission_id,
+                    non_default_values.get("object_permission_id"),
+                )
+                if isinstance(permission_id, str)
+            ),
+            user_api_key_cache=user_api_key_cache,
+        )
 
     # After the key's own cache entry is dropped, so a failure here cannot leave the key
     # authenticating against the access groups it just lost.
