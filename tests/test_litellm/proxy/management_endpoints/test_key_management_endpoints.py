@@ -6948,12 +6948,14 @@ async def test_process_single_key_update():
 
 
 @pytest.mark.asyncio
-async def test_process_single_key_update_invalidates_the_cached_object_permission():
+async def test_bulk_key_update_invalidates_the_cached_object_permission():
     """
-    Regression test for GH #25286.
+    Regression test for GH #25286, on the /key/bulk_update path specifically.
 
-    /key/update upserts the key's object_permission row by reusing its existing id, but
-    never invalidated the cached permission row. A caller that resolved the same
+    _process_single_key_update (used by /key/bulk_update, not the single-key /key/update
+    endpoint - see test_update_key_fn_invalidates_the_cached_object_permission for that one)
+    upserts the key's object_permission row by reusing its existing id, but never
+    invalidated the cached permission row. A caller that resolved the same
     object_permission_id right afterward (e.g. another key/team sharing it, or a retry) saw
     the stale, pre-update grants until the management-object cache TTL expired. This must
     fail before the fix (no delete_cache call for the permission row) and pass after it.
@@ -7014,6 +7016,78 @@ async def test_process_single_key_update_invalidates_the_cached_object_permissio
             proxy_logging_obj=mock_proxy_logging_obj,
             llm_router=mock_llm_router,
             existing_key_row=existing_key,
+        )
+
+    mock_user_api_key_cache.async_delete_cache.assert_any_call(key="object_permission_id:existing_perm_id_123")
+
+
+@pytest.mark.asyncio
+async def test_update_key_fn_invalidates_the_cached_object_permission(monkeypatch):
+    """
+    Regression test for GH #25286, on the single-key /key/update endpoint (update_key_fn)
+    specifically. This is a distinct code path from _process_single_key_update (which only
+    /key/bulk_update calls): update_key_fn has its own inline prepare_key_update_data ->
+    prisma_client.update_data -> _delete_cache_key_object sequence, and a first version of
+    this fix only patched _process_single_key_update, leaving update_key_fn's object
+    permission upsert still serving a stale cached permission row indefinitely (confirmed
+    live: a key's existing object_permission grew a second mcp server, but a read of the
+    same object_permission_id right after kept returning only the first, forever, not just
+    until some cache TTL).
+    """
+    from litellm.proxy._types import LiteLLM_ObjectPermissionBase
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        update_key_fn,
+    )
+
+    hashed_token = "0d62f396c1317066f55a96086517047c737087c61eb2bf016b72e6298927b15b"
+    existing_key_row = LiteLLM_VerificationToken(
+        token=hashed_token,
+        user_id="test-user",
+        object_permission_id="existing_perm_id_123",
+    )
+
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing_key_row)
+    mock_prisma_client.update_data = AsyncMock(return_value={"data": {"token": hashed_token}})
+
+    existing_object_permission = MagicMock()
+    existing_object_permission.model_dump.return_value = {
+        "object_permission_id": "existing_perm_id_123",
+        "mcp_access_groups": ["G1"],
+    }
+    mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
+        return_value=existing_object_permission
+    )
+    updated_object_permission = MagicMock()
+    updated_object_permission.object_permission_id = "existing_perm_id_123"
+    mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(return_value=updated_object_permission)
+
+    mock_user_api_key_cache = MagicMock()
+    mock_user_api_key_cache.async_delete_cache = AsyncMock()
+
+    mock_proxy_logging_obj = MagicMock()
+    mock_proxy_logging_obj.internal_usage_cache.dual_cache.async_delete_cache = AsyncMock()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", mock_user_api_key_cache)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging_obj)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr("litellm.store_audit_logs", False)
+
+    with patch(
+        "litellm.proxy.management_endpoints.key_management_endpoints.sync_key_update_access_group_membership"
+    ):
+        await update_key_fn(
+            request=MagicMock(),
+            data=UpdateKeyRequest(
+                key=hashed_token,
+                object_permission=LiteLLM_ObjectPermissionBase(mcp_access_groups=["G1", "G2"]),
+            ),
+            user_api_key_dict=UserAPIKeyAuth(
+                user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
+            ),
+            litellm_changed_by=None,
         )
 
     mock_user_api_key_cache.async_delete_cache.assert_any_call(key="object_permission_id:existing_perm_id_123")

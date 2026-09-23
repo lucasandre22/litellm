@@ -3153,6 +3153,19 @@ async def update_key_fn(
             proxy_logging_obj=proxy_logging_obj,
         )
 
+        if "object_permission_id" in non_default_values:
+            await invalidate_object_permission_cache(
+                object_permission_ids=tuple(
+                    permission_id
+                    for permission_id in (
+                        existing_key_row.object_permission_id,
+                        non_default_values.get("object_permission_id"),
+                    )
+                    if isinstance(permission_id, str)
+                ),
+                user_api_key_cache=user_api_key_cache,
+            )
+
         # After the key's own cache entry is dropped, so a failure here cannot leave the key
         # authenticating against the access groups it just lost.
         await sync_key_update_access_group_membership(
